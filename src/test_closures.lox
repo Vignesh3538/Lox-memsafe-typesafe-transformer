@@ -1,0 +1,17 @@
+var var1;
+
+fun outer() {
+    var n = 0;
+
+    fun inner() {
+        n = n+1;
+        print n;
+    }
+
+    var1 = inner;
+}
+
+outer();
+var1();
+var1();
+
