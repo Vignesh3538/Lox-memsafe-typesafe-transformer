@@ -1,0 +1,10 @@
+var x = "hello";
+var y = "";
+var n = 0;
+input n;
+var k = 5;
+if (n < k)
+{
+y = x;
+}
+print y;

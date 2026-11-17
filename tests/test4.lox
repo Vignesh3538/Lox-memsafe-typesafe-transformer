@@ -1,0 +1,3 @@
+var x = 4;
+var y = "hello";
+var z = x + y;
