@@ -215,7 +215,7 @@ Stmt ::= VarDecl(name, var_id, Expr) | Assign(name, var_id, Expr)
 | `drop y;` before `print y;` | deferred: freed **after** `print y` reads it |
 
 > [!TIP]
-> Adding `print x;` at the end makes the program **rejected**: x and y share a string on one path only, so no fixed placement frees it exactly once.
+> Adding `print x;` at end makes the program **rejected**: x and y share a string on one path only, so no fixed placement frees it exactly once.
 
 ---
 
