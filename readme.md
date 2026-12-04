@@ -50,7 +50,6 @@ Lox-transformer/
 ├── src/
 │   └── main.rs        # the whole tool (~1,060 lines, standard library only)
 ├── our-tests/         # our test programs (*.lox)
-├── AI-Usage.txt       # AI-generated line ranges
 └── <slides>.pdf       # design slides
 ```
 
@@ -188,7 +187,7 @@ Stmt ::= VarDecl(name, var_id, Expr) | Assign(name, var_id, Expr)
 
 ---
 
-## 🔍 Example (spec Example 3)
+## 🔍 Example
 
 ```diff
  var x = "hello";
