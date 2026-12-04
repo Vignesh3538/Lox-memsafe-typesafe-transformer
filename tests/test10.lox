@@ -1,0 +1,9 @@
+var x = 78;              
+var c=x==x;
+var s="kl";
+while (c)
+{
+print x;
+x = s;
+}
+

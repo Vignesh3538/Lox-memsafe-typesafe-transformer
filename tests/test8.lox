@@ -1,0 +1,19 @@
+var iter = 0;
+var limit = 3;
+var cond = iter < limit;
+var dynVar = 100;
+while (cond)
+{
+var strVal = "string_mode";
+dynVar = strVal;
+var localAlias = dynVar;
+print localAlias;
+var numVal = 200;
+dynVar = numVal;
+var one = 1;
+iter = iter + one;
+cond = iter < limit;
+}
+var expected = 200;
+var check = dynVar == expected;
+print check;

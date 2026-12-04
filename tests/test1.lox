@@ -1,4 +1,11 @@
-var x = "hello";
-var y = " world";
-x = x + y;
+var x = "0";  
+var n=9;
+var i=0;
+var one=1;
+
+while (i < n)
+{
 print x;
+x = "s";
+i = i + one;
+}

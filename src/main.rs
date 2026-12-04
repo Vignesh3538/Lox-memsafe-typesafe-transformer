@@ -1,88 +1,142 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::Path;
 use std::process;
 
-// Defines AST Node representations and typing symbols for Lox
 pub mod ast {
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum Type { Number, Bool, String }
+    pub struct TypeSet {
+        pub has_num: bool,
+        pub has_bool: bool,
+        pub has_str: bool,
+    }
+
+    impl TypeSet {
+        // The empty type set: the variable has no known type (it has not been initialised).
+        pub fn empty() -> Self { Self { has_num: false, has_bool: false, has_str: false } }
+
+        // The type set containing only Number.
+        pub fn num() -> Self { Self { has_num: true, has_bool: false, has_str: false } }
+
+        // The type set containing only Bool.
+        pub fn bool() -> Self { Self { has_num: false, has_bool: true, has_str: false } }
+
+        // The type set containing only String.
+        pub fn str() -> Self { Self { has_num: false, has_bool: false, has_str: true } }
+
+        // True if the set holds more than one type, i.e. the variable's type
+        // depends on which execution path was taken.
+        pub fn is_conflict(&self) -> bool {
+            (self.has_num as u8 + self.has_bool as u8 + self.has_str as u8) > 1
+        }
+
+        // Union of two type sets. Used where two control-flow paths join
+        // (after an if/else, and at the head of a while loop).
+        pub fn merge(&self, other: &Self) -> Self {
+            Self {
+                has_num: self.has_num || other.has_num,
+                has_bool: self.has_bool || other.has_bool,
+                has_str: self.has_str || other.has_str,
+            }
+        }
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum Op { Add, Sub, Eq, Lt, Le, Gt, Ge }
 
     #[derive(Debug, Clone)]
     pub enum Expr {
-        IntLit(i64), BoolLit(bool), StrLit(String),
+        IntLit(f64),
+        BoolLit(bool),
+        StrLit(String),
         Var(String, usize),
         BinOp { left: (String, usize), op: Op, right: (String, usize) },
     }
 
     #[derive(Debug, Clone)]
     pub enum Stmt {
-        VarDecl { stmt_id: usize, name: String, var_id: usize, init: Expr, raw_line: String },
-        Assign { stmt_id: usize, name: String, var_id: usize, expr: Expr, raw_line: String },
-        Print { stmt_id: usize, var: String, var_id: usize, raw_line: String },
-        Input { stmt_id: usize, var: String, var_id: usize, raw_line: String },
+        VarDecl { stmt_id: usize, name: String, var_id: usize, init: Expr, raw_line: String, line_num: usize },
+        Assign { stmt_id: usize, name: String, var_id: usize, expr: Expr, raw_line: String, line_num: usize },
+        Print { stmt_id: usize, var: String, var_id: usize, raw_line: String, line_num: usize },
+        Input { stmt_id: usize, var: String, var_id: usize, raw_line: String, line_num: usize },
         If {
             stmt_id: usize, cond: Expr, cond_line: String, then_open: String, then_body: Vec<Stmt>, then_close: String,
             else_line: Option<String>, else_open: Option<String>, else_body: Option<Vec<Stmt>>, else_close: Option<String>,
+            line_num: usize
         },
         While {
             stmt_id: usize, cond: Expr, cond_line: String, body_open: String, body: Vec<Stmt>, body_close: String,
+            line_num: usize
         },
         Drop(Vec<String>),
     }
 
     impl Stmt {
-        // Retrieves the unique statement identifier for tracking liveness boundaries
+        // Returns the unique id the parser gave this statement. The analyses use it
+        // as the key for per-statement facts (types, live variables). Drop statements
+        // are created later by the drop analyzer and all have id 0.
         pub fn id(&self) -> usize {
             match self {
-                Stmt::VarDecl { stmt_id, .. } | Stmt::Assign { stmt_id, .. } | Stmt::Print { stmt_id, .. } | 
+                Stmt::VarDecl { stmt_id, .. } | Stmt::Assign { stmt_id, .. } | Stmt::Print { stmt_id, .. } |
                 Stmt::Input { stmt_id, .. } | Stmt::If { stmt_id, .. } | Stmt::While { stmt_id, .. } => *stmt_id,
+                Stmt::Drop(_) => 0,
+            }
+        }
+
+        // Returns the 1-based source line of the statement, for error messages
+        // (0 for drop statements, which have no source line).
+        pub fn line_num(&self) -> usize {
+            match self {
+                Stmt::VarDecl { line_num, .. } | Stmt::Assign { line_num, .. } | Stmt::Print { line_num, .. } |
+                Stmt::Input { line_num, .. } | Stmt::If { line_num, .. } | Stmt::While { line_num, .. } => *line_num,
                 Stmt::Drop(_) => 0,
             }
         }
     }
 }
 
-// Parses Lox keywords, symbols, identifiers, literals into Tokens
 pub mod lexer {
     #[derive(Debug, Clone, PartialEq)]
     pub enum Token {
         Var, Print, Input, If, Else, While,
-        Id(String), Int(i64), Str(String), Bool(bool),
+        Id(String), Int(f64), Str(String), Bool(bool),
         Assign, Plus, Minus, EqEq, Lt, Le, Gt, Ge,
         Semi, LParen, RParen, LBrace, RBrace,
     }
 
-    // Tokenizes a single line of input string into a vector of Tokens preserving order
+    // Splits one source line into tokens. Scanning stops at a `//` comment.
+    // Keywords (var, print, input, if, else, while) and the literals true/false
+    // get their own tokens; integer literals are stored as f64 because Lox
+    // numbers are doubles. Returns an error for an unterminated string literal
+    // or for any character outside the supported Lox subset.
     pub fn tokenize(line: &str) -> Result<Vec<Token>, String> {
         let mut tokens = Vec::new();
         let mut chars = line.chars().peekable();
         while let Some(&c) = chars.peek() {
             match c {
                 ' ' | '\t' | '\r' | '\n' => { chars.next(); }
+                '/' => {
+                    chars.next();
+                    if chars.peek() == Some(&'/') { break; }
+                    else { return Err("Unexpected character: /".to_string()); }
+                }
                 '+' => { tokens.push(Token::Plus); chars.next(); }
                 '-' => { tokens.push(Token::Minus); chars.next(); }
                 '=' => {
                     chars.next();
-                    if chars.peek() == Some(&'=') {
-                        tokens.push(Token::EqEq); chars.next();
-                    } else { tokens.push(Token::Assign); }
+                    if chars.peek() == Some(&'=') { tokens.push(Token::EqEq); chars.next(); }
+                    else { tokens.push(Token::Assign); }
                 }
                 '<' => {
                     chars.next();
-                    if chars.peek() == Some(&'=') {
-                        tokens.push(Token::Le); chars.next();
-                    } else { tokens.push(Token::Lt); }
+                    if chars.peek() == Some(&'=') { tokens.push(Token::Le); chars.next(); }
+                    else { tokens.push(Token::Lt); }
                 }
                 '>' => {
                     chars.next();
-                    if chars.peek() == Some(&'=') {
-                        tokens.push(Token::Ge); chars.next();
-                    } else { tokens.push(Token::Gt); }
+                    if chars.peek() == Some(&'=') { tokens.push(Token::Ge); chars.next(); }
+                    else { tokens.push(Token::Gt); }
                 }
                 ';' => { tokens.push(Token::Semi); chars.next(); }
                 '(' => { tokens.push(Token::LParen); chars.next(); }
@@ -105,7 +159,7 @@ pub mod lexer {
                     while let Some(&c) = chars.peek() {
                         if c.is_ascii_digit() { s.push(c); chars.next(); } else { break; }
                     }
-                    tokens.push(Token::Int(s.parse().unwrap()));
+                    tokens.push(Token::Int(s.parse::<f64>().map_err(|e| format!("Invalid number: {}", e))?));
                 }
                 'a'..='z' | 'A'..='Z' | '_' => {
                     let mut s = String::new();
@@ -127,290 +181,318 @@ pub mod lexer {
     }
 }
 
-// Generates an Abstract Syntax Tree from Lox string slices preserving raw string structure
 pub mod parser {
     use crate::ast::*;
     use crate::lexer::{self, Token};
 
-    // Main parsing entrypoint handling block discovery and line iteration
-    pub fn parse(source: &str) -> Result<Vec<Stmt>, String> {
+    // True if a trimmed line consists only of a `//` comment.
+    fn is_comment_line(trimmed: &str) -> bool {
+        trimmed.starts_with("//")
+    }
+
+    // Returns the part of a trimmed line before any `//` comment, without trailing
+    // spaces. Used to recognise `{`, `}` and `else` lines that carry a trailing comment.
+    fn code_part(trimmed: &str) -> &str {
+        match trimmed.find("//") {
+            Some(pos) => trimmed[..pos].trim_end(),
+            None => trimmed,
+        }
+    }
+
+    // Returns `line` preceded by the buffered comment-only lines (one per line) and
+    // empties the buffer. Comment lines are attached to the next real line this way,
+    // so the printer emits them at their original position, in their original order.
+    fn take_pending(pending: &mut Vec<String>, line: &str) -> String {
+        if pending.is_empty() { return line.to_string(); }
+        let mut text = pending.join("\n");
+        text.push('\n');
+        text.push_str(line);
+        pending.clear();
+        text
+    }
+
+    // Parses the whole program, line by line, into a list of top-level statements.
+    // Every simple statement must fit on one line. An `if`/`while` header is followed
+    // by a `{ ... }` block (each brace on its own line), and an `else` block is
+    // attached when the next non-blank, non-comment line is `else`. The original text
+    // of every line is kept so the output reproduces the input. Blank lines are
+    // dropped; comment-only lines are kept and attached to the next line. Returns
+    // the statements and the comment lines that follow the last statement.
+    pub fn parse(source: &str) -> Result<(Vec<Stmt>, Vec<String>), String> {
         let lines: Vec<&str> = source.lines().collect();
         let mut stmts = Vec::new();
+        let mut pending: Vec<String> = Vec::new();
         let mut i = 0;
         let mut next_stmt_id = 1;
         while i < lines.len() {
             let line = lines[i];
-            let raw_line = line.to_string();
             let trimmed = line.trim();
             if trimmed.is_empty() { i += 1; continue; }
+            if is_comment_line(trimmed) { pending.push(line.to_string()); i += 1; continue; }
             let tokens = lexer::tokenize(trimmed)?;
-            if tokens.is_empty() { i += 1; continue; }
+            if tokens.is_empty() { pending.push(line.to_string()); i += 1; continue; }
+            let raw_line = take_pending(&mut pending, line);
             let stmt_id = next_stmt_id;
             next_stmt_id += 1;
             match tokens[0] {
                 Token::Var => {
-                    let (name, init) = parse_var_decl(&tokens)?;
-                    stmts.push(Stmt::VarDecl { stmt_id, name, var_id: 0, init, raw_line });
+                    let (name, init) = parse_var_decl(&tokens, i + 1)?;
+                    stmts.push(Stmt::VarDecl { stmt_id, name, var_id: 0, init, raw_line, line_num: i + 1 });
                     i += 1;
                 }
                 Token::Print => {
-                    stmts.push(Stmt::Print { stmt_id, var: parse_print(&tokens)?, var_id: 0, raw_line });
+                    stmts.push(Stmt::Print { stmt_id, var: parse_print(&tokens, i + 1)?, var_id: 0, raw_line, line_num: i + 1 });
                     i += 1;
                 }
                 Token::Input => {
-                    stmts.push(Stmt::Input { stmt_id, var: parse_input(&tokens)?, var_id: 0, raw_line });
+                    stmts.push(Stmt::Input { stmt_id, var: parse_input(&tokens, i + 1)?, var_id: 0, raw_line, line_num: i + 1 });
                     i += 1;
                 }
                 Token::If => {
-                    let cond = parse_condition(&tokens)?;
+                    let cond = parse_condition(&tokens, i + 1)?;
+                    let line_num = i + 1;
                     i += 1;
-                    let then_open = check_and_consume_brace(&lines, &mut i, "{")?;
-                    let then_body = parse_block(&lines, &mut i, &mut next_stmt_id)?;
-                    let then_close = check_and_consume_brace(&lines, &mut i, "}")?;
+                    let then_open = check_and_consume_brace(&lines, &mut i, "{", &mut pending)?;
+                    let then_body = parse_block(&lines, &mut i, &mut next_stmt_id, &mut pending)?;
+                    let then_close = check_and_consume_brace(&lines, &mut i, "}", &mut pending)?;
                     let (mut else_line, mut else_open, mut else_body, mut else_close) = (None, None, None, None);
                     let saved_i = i;
-                    while i < lines.len() && lines[i].trim().is_empty() { i += 1; }
-                    if i < lines.len() && lines[i].trim() == "else" {
-                        else_line = Some(lines[i].to_string()); i += 1;
-                        else_open = Some(check_and_consume_brace(&lines, &mut i, "{")?);
-                        else_body = Some(parse_block(&lines, &mut i, &mut next_stmt_id)?);
-                        else_close = Some(check_and_consume_brace(&lines, &mut i, "}")?);
+                    let mut skipped_comments = Vec::new();
+                    while i < lines.len() && (lines[i].trim().is_empty() || is_comment_line(lines[i].trim())) {
+                        if is_comment_line(lines[i].trim()) { skipped_comments.push(lines[i].to_string()); }
+                        i += 1;
+                    }
+                    if i < lines.len() && code_part(lines[i].trim()) == "else" {
+                        pending.extend(skipped_comments);
+                        else_line = Some(take_pending(&mut pending, lines[i])); i += 1;
+                        else_open = Some(check_and_consume_brace(&lines, &mut i, "{", &mut pending)?);
+                        else_body = Some(parse_block(&lines, &mut i, &mut next_stmt_id, &mut pending)?);
+                        else_close = Some(check_and_consume_brace(&lines, &mut i, "}", &mut pending)?);
                     } else { i = saved_i; }
-                    stmts.push(Stmt::If { stmt_id, cond, cond_line: raw_line, then_open, then_body, then_close, else_line, else_open, else_body, else_close });
+                    stmts.push(Stmt::If { stmt_id, cond, cond_line: raw_line, then_open, then_body, then_close, else_line, else_open, else_body, else_close, line_num });
                 }
                 Token::While => {
-                    let cond = parse_condition(&tokens)?;
+                    let cond = parse_condition(&tokens, i + 1)?;
+                    let line_num = i + 1;
                     i += 1;
-                    let body_open = check_and_consume_brace(&lines, &mut i, "{")?;
-                    let body = parse_block(&lines, &mut i, &mut next_stmt_id)?;
-                    let body_close = check_and_consume_brace(&lines, &mut i, "}")?;
-                    stmts.push(Stmt::While { stmt_id, cond, cond_line: raw_line, body_open, body, body_close });
+                    let body_open = check_and_consume_brace(&lines, &mut i, "{", &mut pending)?;
+                    let body = parse_block(&lines, &mut i, &mut next_stmt_id, &mut pending)?;
+                    let body_close = check_and_consume_brace(&lines, &mut i, "}", &mut pending)?;
+                    stmts.push(Stmt::While { stmt_id, cond, cond_line: raw_line, body_open, body, body_close, line_num });
                 }
                 Token::Id(ref name) => {
                     if tokens.len() > 1 && tokens[1] == Token::Assign {
-                        let expr = parse_expr(&tokens[2..tokens.len()-1])?;
-                        stmts.push(Stmt::Assign { stmt_id, name: name.clone(), var_id: 0, expr, raw_line });
+                        let expr = parse_expr(&tokens[2..], i + 1)?;
+                        stmts.push(Stmt::Assign { stmt_id, name: name.clone(), var_id: 0, expr, raw_line, line_num: i + 1 });
                         i += 1;
-                    } else { return Err(format!("Unexpected tokens starting with ID {}", name)); }
+                    } else { return Err(format!("Line {}: Unexpected tokens starting with ID {}", i + 1, name)); }
                 }
-                _ => return Err(format!("Unexpected start of statement: {:?}", tokens[0])),
+                _ => return Err(format!("Line {}: Unexpected start of statement: {:?}", i + 1, tokens[0])),
             }
         }
-        Ok(stmts)
+        Ok((stmts, pending))
     }
 
-    // Ensures strict bracket layout per line requirements isolating tokens
-    fn check_and_consume_brace(lines: &[&str], i: &mut usize, expected: &str) -> Result<String, String> {
+    // Skips blank lines (and buffers comment lines), then requires the next line to
+    // be exactly `expected` (`{` or `}`), optionally followed by a `//` comment.
+    // Returns that line's original text with any buffered comments in front of it.
+    fn check_and_consume_brace(lines: &[&str], i: &mut usize, expected: &str, pending: &mut Vec<String>) -> Result<String, String> {
         while *i < lines.len() {
             let line = lines[*i];
             let trimmed = line.trim();
             if trimmed.is_empty() { *i += 1; continue; }
-            if trimmed == expected { *i += 1; return Ok(line.to_string()); }
-            else { return Err(format!("Expected '{}', found '{}'", expected, trimmed)); }
+            if is_comment_line(trimmed) { pending.push(line.to_string()); *i += 1; continue; }
+            if code_part(trimmed) == expected { *i += 1; return Ok(take_pending(pending, line)); }
+            else { return Err(format!("Line {}: Expected '{}', found '{}'", *i + 1, expected, trimmed)); }
         }
         Err(format!("Expected '{}', but reached EOF", expected))
     }
 
-    // Recursively processes non-nested block inner contents terminating at braces
-    fn parse_block(lines: &[&str], i: &mut usize, next_stmt_id: &mut usize) -> Result<Vec<Stmt>, String> {
+    // Parses the statements of a block body, stopping at (but not consuming) the
+    // closing `}`. Only simple statements are allowed: a nested `if` or `while` is
+    // rejected because the language subset forbids nesting compound statements.
+    // Comment lines just before the `}` stay buffered and are attached to the `}` line.
+    fn parse_block(lines: &[&str], i: &mut usize, next_stmt_id: &mut usize, pending: &mut Vec<String>) -> Result<Vec<Stmt>, String> {
         let mut body = Vec::new();
         while *i < lines.len() {
             let line = lines[*i];
             let trimmed = line.trim();
             if trimmed.is_empty() { *i += 1; continue; }
-            if trimmed == "}" { break; }
+            if is_comment_line(trimmed) { pending.push(line.to_string()); *i += 1; continue; }
+            if code_part(trimmed) == "}" { break; }
             let tokens = lexer::tokenize(trimmed)?;
-            let raw_line = line.to_string();
+            let raw_line = take_pending(pending, line);
             let stmt_id = *next_stmt_id;
             *next_stmt_id += 1;
             match tokens[0] {
                 Token::Var => {
-                    let (name, init) = parse_var_decl(&tokens)?;
-                    body.push(Stmt::VarDecl { stmt_id, name, var_id: 0, init, raw_line });
+                    let (name, init) = parse_var_decl(&tokens, *i + 1)?;
+                    body.push(Stmt::VarDecl { stmt_id, name, var_id: 0, init, raw_line, line_num: *i + 1 });
                 }
                 Token::Print => {
-                    body.push(Stmt::Print { stmt_id, var: parse_print(&tokens)?, var_id: 0, raw_line });
+                    body.push(Stmt::Print { stmt_id, var: parse_print(&tokens, *i + 1)?, var_id: 0, raw_line, line_num: *i + 1 });
                 }
                 Token::Input => {
-                    body.push(Stmt::Input { stmt_id, var: parse_input(&tokens)?, var_id: 0, raw_line });
+                    body.push(Stmt::Input { stmt_id, var: parse_input(&tokens, *i + 1)?, var_id: 0, raw_line, line_num: *i + 1 });
                 }
                 Token::Id(ref name) => {
                     if tokens.len() > 1 && tokens[1] == Token::Assign {
-                        let expr = parse_expr(&tokens[2..tokens.len()-1])?;
-                        body.push(Stmt::Assign { stmt_id, name: name.clone(), var_id: 0, expr, raw_line });
-                    } else { return Err(format!("Invalid statement in block: {}", trimmed)); }
+                        let expr = parse_expr(&tokens[2..], *i + 1)?;
+                        body.push(Stmt::Assign { stmt_id, name: name.clone(), var_id: 0, expr, raw_line, line_num: *i + 1 });
+                    } else { return Err(format!("Line {}: Invalid statement in block: {}", *i + 1, trimmed)); }
                 }
-                _ => return Err(format!("Compound statements cannot be nested, or invalid stmt: {}", trimmed)),
+                _ => return Err(format!("Line {}: Compound statements cannot be nested, or invalid stmt: {}", *i + 1, trimmed)),
             }
             *i += 1;
         }
         Ok(body)
     }
 
-    // Identifies binary operators and scalar literals within an expression assignment strictly
-    fn parse_expr(tokens: &[Token]) -> Result<Expr, String> {
-        if tokens.len() == 1 {
-            match &tokens[0] {
+    // Parses an expression: either a single literal or variable, or
+    // `variable operator variable` with exactly one operator (operands of an
+    // operator must be variables). A trailing `;` is ignored.
+    fn parse_expr(tokens: &[Token], line_num: usize) -> Result<Expr, String> {
+        let len = tokens.len();
+        if len == 0 { return Err(format!("Line {}: Empty expression", line_num)); }
+
+        let t = if tokens.last() == Some(&Token::Semi) { &tokens[..len-1] } else { tokens };
+
+        if t.len() == 1 {
+            match &t[0] {
                 Token::Int(n) => Ok(Expr::IntLit(*n)),
                 Token::Bool(b) => Ok(Expr::BoolLit(*b)),
                 Token::Str(s) => Ok(Expr::StrLit(s.clone())),
                 Token::Id(name) => Ok(Expr::Var(name.clone(), 0)),
-                _ => Err(format!("Invalid expression: {:?}", tokens)),
+                _ => Err(format!("Line {}: Invalid expression", line_num)),
             }
-        } else if tokens.len() == 3 {
-            let left = match &tokens[0] { Token::Id(name) => name.clone(), _ => return Err("Left operand must be a variable".to_string()) };
-            let right = match &tokens[2] { Token::Id(name) => name.clone(), _ => return Err("Right operand must be a variable".to_string()) };
-            let op = match &tokens[1] {
+        } else if t.len() == 3 {
+            let left = match &t[0] { Token::Id(name) => name.clone(), _ => return Err(format!("Line {}: Left operand must be a variable", line_num)) };
+            let right = match &t[2] { Token::Id(name) => name.clone(), _ => return Err(format!("Line {}: Right operand must be a variable", line_num)) };
+            let op = match &t[1] {
                 Token::Plus => Op::Add, Token::Minus => Op::Sub, Token::EqEq => Op::Eq,
                 Token::Lt => Op::Lt, Token::Le => Op::Le, Token::Gt => Op::Gt, Token::Ge => Op::Ge,
-                _ => return Err("Invalid operator".to_string()),
+                _ => return Err(format!("Line {}: Invalid operator", line_num)),
             };
             Ok(Expr::BinOp { left: (left, 0), op, right: (right, 0) })
-        } else { Err("Expressions may only contain 1 literal/variable or 2 variables with 1 operator".to_string()) }
+        } else { Err(format!("Line {}: Expressions may only contain 1 literal/variable or 2 variables with 1 operator", line_num)) }
     }
 
-    // Enforces structure and extraction of valid variable declarations rejecting malformed inputs
-    fn parse_var_decl(tokens: &[Token]) -> Result<(String, Expr), String> {
-        if tokens.len() < 5 || tokens[0] != Token::Var || tokens[2] != Token::Assign || tokens.last() != Some(&Token::Semi) { return Err("Invalid var declaration".to_string()); }
-        let name = match &tokens[1] { Token::Id(name) => name.clone(), _ => return Err("Expected identifier after 'var'".to_string()) };
-        Ok((name, parse_expr(&tokens[3..tokens.len()-1])?))
+    // Parses `var name = expression;` and returns the name and the initialiser.
+    fn parse_var_decl(tokens: &[Token], line_num: usize) -> Result<(String, Expr), String> {
+        if tokens.len() < 4 || tokens[0] != Token::Var || tokens[2] != Token::Assign || tokens.last() != Some(&Token::Semi) { return Err(format!("Line {}: Invalid var declaration", line_num)); }
+        let name = match &tokens[1] { Token::Id(name) => name.clone(), _ => return Err(format!("Line {}: Expected identifier after 'var'", line_num)) };
+        Ok((name, parse_expr(&tokens[3..], line_num)?))
     }
 
-    // Enforces structure and extraction of single-variable print statements precisely
-    fn parse_print(tokens: &[Token]) -> Result<String, String> {
+    // Parses `print name;` and returns the variable name.
+    fn parse_print(tokens: &[Token], line_num: usize) -> Result<String, String> {
         if tokens.len() == 3 && tokens[0] == Token::Print && tokens[2] == Token::Semi {
             if let Token::Id(name) = &tokens[1] { return Ok(name.clone()); }
         }
-        Err("Invalid print statement".to_string())
+        Err(format!("Line {}: Invalid print statement", line_num))
     }
 
-    // Enforces structure and extraction of input queries targeted to a specific numeric variable rigidly
-    fn parse_input(tokens: &[Token]) -> Result<String, String> {
+    // Parses `input name;` and returns the variable name.
+    fn parse_input(tokens: &[Token], line_num: usize) -> Result<String, String> {
         if tokens.len() == 3 && tokens[0] == Token::Input && tokens[2] == Token::Semi {
             if let Token::Id(name) = &tokens[1] { return Ok(name.clone()); }
         }
-        Err("Invalid input statement".to_string())
+        Err(format!("Line {}: Invalid input statement", line_num))
     }
 
-    // Extracts boundary definitions and boolean operators surrounding conditional bodies explicitly
-    fn parse_condition(tokens: &[Token]) -> Result<Expr, String> {
+    // Parses the expression between the parentheses of an `if (...)` or
+    // `while (...)` header, which must take up the whole line.
+    fn parse_condition(tokens: &[Token], line_num: usize) -> Result<Expr, String> {
         if tokens.len() >= 4 && tokens[1] == Token::LParen && tokens.last() == Some(&Token::RParen) {
-            parse_expr(&tokens[2..tokens.len()-1])
-        } else { Err("Invalid if/while condition format".to_string()) }
+            parse_expr(&tokens[2..tokens.len()-1], line_num)
+        } else { Err(format!("Line {}: Invalid if/while condition format", line_num)) }
     }
 }
 
-// Evaluates operator constraints, scope bindings, variable type signatures, and rejects unsafe behavior
-pub mod type_checker {
+pub mod scope_resolver {
     use crate::ast::*;
     use std::collections::HashMap;
 
-    pub struct TypeChecker {
-        scopes: Vec<HashMap<String, (Type, usize)>>,
-        pub next_var_id: usize,
-        pub string_vars: Vec<usize>,
+    pub struct ScopeResolver {
+        scopes: Vec<HashMap<String, usize>>,
+        next_var_id: usize,
         pub var_names: HashMap<usize, String>,
     }
 
-    impl TypeChecker {
-        // Initializes context frame with the base scope layer securely
+    impl ScopeResolver {
+        // Creates a resolver with only the global scope open.
         pub fn new() -> Self {
-            Self { scopes: vec![HashMap::new()], next_var_id: 1, string_vars: Vec::new(), var_names: HashMap::new() }
+            Self { scopes: vec![HashMap::new()], next_var_id: 1, var_names: HashMap::new() }
         }
 
-        // Commences block depth entry tracking shadowing capabilities
+        // Opens a new innermost scope (for an if, else or while body).
         fn enter_scope(&mut self) { self.scopes.push(HashMap::new()); }
 
-        // Clears variable environments exiting block bounds isolating allocations
+        // Closes the innermost scope; its variables are no longer visible.
         fn exit_scope(&mut self) { self.scopes.pop(); }
 
-        // Binds new variable IDs within active scope layers barring local collisions
-        fn declare(&mut self, name: &str, ty: Type) -> Result<usize, String> {
+        // Declares `name` in the innermost scope and gives it a fresh numeric id, so a
+        // variable that shadows an outer one is treated as a different variable.
+        // A second declaration of the same name in the same scope is an error.
+        fn declare(&mut self, name: &str, line_num: usize) -> Result<usize, String> {
             let current = self.scopes.last_mut().unwrap();
-            if current.contains_key(name) { return Err(format!("Variable '{}' already declared in this scope", name)); }
+            if current.contains_key(name) { return Err(format!("Line {}: Variable '{}' already declared in scope", line_num, name)); }
             let id = self.next_var_id;
             self.next_var_id += 1;
-            current.insert(name.to_string(), (ty.clone(), id));
+            current.insert(name.to_string(), id);
             self.var_names.insert(id, name.to_string());
-            if ty == Type::String { self.string_vars.push(id); }
             Ok(id)
         }
 
-        // Resolves shadowed scoping upward looking for a valid variable reference mapping globally
-        fn lookup(&self, name: &str) -> Result<(Type, usize), String> {
+        // Returns the id of the nearest visible declaration of `name`, searching from
+        // the innermost scope outwards. Using an undeclared variable is an error.
+        fn lookup(&self, name: &str, line_num: usize) -> Result<usize, String> {
             for scope in self.scopes.iter().rev() {
-                if let Some(res) = scope.get(name) { return Ok(res.clone()); }
+                if let Some(&id) = scope.get(name) { return Ok(id); }
             }
-            Err(format!("Undeclared variable '{}'", name))
+            Err(format!("Line {}: Undeclared variable '{}'", line_num, name))
         }
 
-        // Resolves type derivations and ensures operator conformity over inner operands recursively
-        fn check_expr(&mut self, expr: &mut Expr) -> Result<Type, String> {
+        // Fills in the resolved id of every variable used in an expression.
+        fn resolve_expr(&self, expr: &mut Expr, line_num: usize) -> Result<(), String> {
             match expr {
-                Expr::IntLit(_) => Ok(Type::Number),
-                Expr::BoolLit(_) => Ok(Type::Bool),
-                Expr::StrLit(_) => Ok(Type::String),
-                Expr::Var(name, id_out) => {
-                    let (ty, id) = self.lookup(name)?;
-                    *id_out = id;
-                    Ok(ty)
-                },
-                Expr::BinOp { left, op, right } => {
-                    let (t1, id1) = self.lookup(&left.0)?; left.1 = id1;
-                    let (t2, id2) = self.lookup(&right.0)?; right.1 = id2;
-                    match op {
-                        Op::Add => {
-                            if t1 == Type::Number && t2 == Type::Number { Ok(Type::Number) }
-                            else if t1 == Type::String && t2 == Type::String { Ok(Type::String) }
-                            else { Err("'+' operands must be either both Number or both String".to_string()) }
-                        }
-                        Op::Sub => {
-                            if t1 == Type::Number && t2 == Type::Number { Ok(Type::Number) }
-                            else { Err("'-' operands must be Number".to_string()) }
-                        }
-                        Op::Eq => {
-                            if t1 == t2 { Ok(Type::Bool) }
-                            else { Err("'==' operands must have matching types".to_string()) }
-                        }
-                        Op::Lt | Op::Le | Op::Gt | Op::Ge => {
-                            if t1 == Type::Number && t2 == Type::Number { Ok(Type::Bool) }
-                            else { Err("Relational operator (<, <=, >, >=) operands must be Number".to_string()) }
-                        }
+                Expr::Var(name, id_out) => { *id_out = self.lookup(name, line_num)?; }
+                Expr::BinOp { left, right, .. } => {
+                    left.1 = self.lookup(&left.0, line_num)?;
+                    right.1 = self.lookup(&right.0, line_num)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        // Resolves every variable reference in a statement to a unique id. A
+        // declaration's initialiser is resolved before the new variable is declared,
+        // so in `var s = s;` the right-hand `s` refers to the outer variable. Each
+        // if, else and while body is resolved in its own scope.
+        pub fn resolve_stmt(&mut self, stmt: &mut Stmt) -> Result<(), String> {
+            match stmt {
+                Stmt::VarDecl { name, var_id, init, line_num, .. } => {
+                    self.resolve_expr(init, *line_num)?;
+                    *var_id = self.declare(name, *line_num)?;
+                }
+                Stmt::Assign { name, var_id, expr, line_num, .. } => {
+                    self.resolve_expr(expr, *line_num)?;
+                    *var_id = self.lookup(name, *line_num)?;
+                }
+                Stmt::Print { var, var_id, line_num, .. } | Stmt::Input { var, var_id, line_num, .. } => {
+                    *var_id = self.lookup(var, *line_num)?;
+                }
+                Stmt::If { cond, then_body, else_body, line_num, .. } => {
+                    self.resolve_expr(cond, *line_num)?;
+                    self.enter_scope(); for s in then_body { self.resolve_stmt(s)?; } self.exit_scope();
+                    if let Some(eb) = else_body {
+                        self.enter_scope(); for s in eb { self.resolve_stmt(s)?; } self.exit_scope();
                     }
                 }
-            }
-        }
-
-        // Validates structural block constraints binding execution layers iteratively matching AST
-        pub fn check_stmt(&mut self, stmt: &mut Stmt) -> Result<(), String> {
-            match stmt {
-                Stmt::VarDecl { name, init, var_id, .. } => {
-                    let ty = self.check_expr(init)?;
-                    *var_id = self.declare(name, ty)?;
-                }
-                Stmt::Assign { name, expr, var_id, .. } => {
-                    let expr_ty = self.check_expr(expr)?;
-                    let (var_ty, id) = self.lookup(name)?;
-                    if expr_ty != var_ty { return Err(format!("Type mismatch assigning to '{}'", name)); }
-                    *var_id = id;
-                }
-                Stmt::Print { var, var_id, .. } => {
-                    let (_, id) = self.lookup(var)?;
-                    *var_id = id;
-                }
-                Stmt::Input { var, var_id, .. } => {
-                    let (ty, id) = self.lookup(var)?;
-                    if ty != Type::Number { return Err(format!("'input' requires Number, found {:?}", ty)); }
-                    *var_id = id;
-                }
-                Stmt::If { cond, then_body, else_body, .. } => {
-                    if self.check_expr(cond)? != Type::Bool { return Err(format!("'if' condition must be Bool")); }
-                    self.enter_scope(); for s in then_body { self.check_stmt(s)?; } self.exit_scope();
-                    if let Some(eb) = else_body { self.enter_scope(); for s in eb { self.check_stmt(s)?; } self.exit_scope(); }
-                }
-                Stmt::While { cond, body, .. } => {
-                    if self.check_expr(cond)? != Type::Bool { return Err(format!("'while' condition must be Bool")); }
-                    self.enter_scope(); for s in body { self.check_stmt(s)?; } self.exit_scope();
+                Stmt::While { cond, body, line_num, .. } => {
+                    self.resolve_expr(cond, *line_num)?;
+                    self.enter_scope(); for s in body { self.resolve_stmt(s)?; } self.exit_scope();
                 }
                 Stmt::Drop(_) => {}
             }
@@ -419,7 +501,166 @@ pub mod type_checker {
     }
 }
 
-// Reconciles alias derivations leveraging backward liveness tracking yielding exact immediate-drop placement
+pub mod type_checker {
+    use crate::ast::*;
+    use std::collections::HashMap;
+
+    pub struct TypeChecker {
+        pub current_types: HashMap<usize, TypeSet>,
+        pub env_before: HashMap<usize, HashMap<usize, TypeSet>>,
+        pub env_after: HashMap<usize, HashMap<usize, TypeSet>>,
+    }
+
+    impl TypeChecker {
+        // Creates a checker with no variables typed yet.
+        pub fn new() -> Self {
+            Self { current_types: HashMap::new(), env_before: HashMap::new(), env_after: HashMap::new() }
+        }
+
+        // Computes the type set of an expression and rejects anything that could be
+        // type-unsafe on some execution path: `+` needs two Numbers or two Strings,
+        // `-` and `<`, `<=`, `>`, `>=` need two Numbers, and `==` needs two operands
+        // of the same single type. Reading a variable that may be a String on one
+        // path and another type on another path is rejected too, because no fixed
+        // drop placement can then free its string correctly on every path.
+        fn check_expr(&self, expr: &Expr, line_num: usize) -> Result<TypeSet, String> {
+            match expr {
+                Expr::IntLit(_) => Ok(TypeSet::num()),
+                Expr::BoolLit(_) => Ok(TypeSet::bool()),
+                Expr::StrLit(_) => Ok(TypeSet::str()),
+                Expr::Var(name, id) => {
+                    let ts = self.current_types.get(id).cloned().unwrap_or(TypeSet::empty());
+                    if ts.has_str && ts.is_conflict() { return Err(format!("Line {}: Variable '{}' has conflicting types on execution paths (including String)", line_num, name)); }
+                    if ts == TypeSet::empty() { return Err(format!("Line {}: Variable '{}' read before initialization", line_num, name)); }
+                    Ok(ts)
+                },
+                Expr::BinOp { left, op, right } => {
+                    let t1 = self.current_types.get(&left.1).cloned().unwrap_or(TypeSet::empty());
+                    let t2 = self.current_types.get(&right.1).cloned().unwrap_or(TypeSet::empty());
+                    if (t1.has_str && t1.is_conflict()) || (t2.has_str && t2.is_conflict()) {
+                        return Err(format!("Line {}: Conflicting types in operands (including String)", line_num));
+                    }
+
+                    match op {
+                        Op::Add => {
+                            if t1.has_num && t2.has_num && !t1.has_str && !t2.has_str && !t1.has_bool && !t2.has_bool { Ok(TypeSet::num()) }
+                            else if t1.has_str && t2.has_str && !t1.has_num && !t2.has_num && !t1.has_bool && !t2.has_bool { Ok(TypeSet::str()) }
+                            else { Err(format!("Line {}: '+' operands must match (both Number or both String)", line_num)) }
+                        }
+                        Op::Sub => {
+                            if t1.has_num && t2.has_num && !t1.has_str && !t2.has_str && !t1.has_bool && !t2.has_bool { Ok(TypeSet::num()) }
+                            else { Err(format!("Line {}: '-' operands must be strictly Number", line_num)) }
+                        }
+                        Op::Eq => {
+                            if (t1.has_num && t2.has_num && !t1.has_str && !t1.has_bool && !t2.has_str && !t2.has_bool) ||
+                               (t1.has_str && t2.has_str && !t1.has_num && !t1.has_bool && !t2.has_num && !t2.has_bool) ||
+                               (t1.has_bool && t2.has_bool && !t1.has_num && !t1.has_str && !t2.has_num && !t2.has_str) { Ok(TypeSet::bool()) }
+                            else { Err(format!("Line {}: '==' operands must match types strictly", line_num)) }
+                        }
+                        Op::Lt | Op::Le | Op::Gt | Op::Ge => {
+                            if t1.has_num && t2.has_num && !t1.has_str && !t2.has_str && !t1.has_bool && !t2.has_bool { Ok(TypeSet::bool()) }
+                            else { Err(format!("Line {}: Relational ops require Number", line_num)) }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Type-checks one statement and records the variable types just before and
+        // just after it (keyed by statement id) for the drop analysis. An assignment
+        // gives the variable the type of its new value, and `input` makes it a Number.
+        // If/while conditions must be exactly Bool. The two branches of an if are
+        // checked separately and their results merged by set union; a while body is
+        // re-checked until the types at the loop head stop changing. Printing a
+        // variable that may be a String or another type is rejected.
+        pub fn check_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+            let s_id = stmt.id();
+            let line_num = stmt.line_num();
+            self.env_before.insert(s_id, self.current_types.clone());
+
+            match stmt {
+                Stmt::VarDecl { var_id, init, .. } => {
+                    let ts = self.check_expr(init, line_num)?;
+                    self.current_types.insert(*var_id, ts);
+                }
+                Stmt::Assign { var_id, expr, .. } => {
+                    let ts = self.check_expr(expr, line_num)?;
+                    self.current_types.insert(*var_id, ts);
+                }
+                Stmt::Print { var, var_id, line_num, .. } => {
+                    let ts = self.current_types.get(var_id).cloned().unwrap_or(TypeSet::empty());
+                    if ts.has_str && ts.is_conflict() { return Err(format!("Line {}: Cannot print '{}' because it may be a String or another type", line_num, var)); }
+                }
+                Stmt::Input { var_id, .. } => {
+                    self.current_types.insert(*var_id, TypeSet::num());
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    let cond_ts = self.check_expr(cond, line_num)?;
+                    if !cond_ts.has_bool || cond_ts.has_num || cond_ts.has_str { return Err(format!("Line {}: If condition must be bool", line_num)); }
+
+                    let base = self.current_types.clone();
+
+                    self.current_types = base.clone();
+                    for s in then_body { self.check_stmt(s)?; }
+                    let then_types = self.current_types.clone();
+
+                    self.current_types = base;
+                    if let Some(eb) = else_body {
+                        for s in eb { self.check_stmt(s)?; }
+                    }
+                    let else_types = self.current_types.clone();
+
+                    self.current_types.clear();
+                    for (id, t1) in then_types {
+                        if let Some(t2) = else_types.get(&id) {
+                            self.current_types.insert(id, t1.merge(t2));
+                        } else {
+                            self.current_types.insert(id, t1);
+                        }
+                    }
+                    for (id, t2) in else_types {
+                        if !self.current_types.contains_key(&id) {
+                            self.current_types.insert(id, t2);
+                        }
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    let mut loop_types = self.current_types.clone();
+                    loop {
+                        let old = loop_types.clone();
+                        self.current_types = old.clone();
+
+                        let cond_ts = self.check_expr(cond, line_num)?;
+                        if !cond_ts.has_bool || cond_ts.has_num || cond_ts.has_str { return Err(format!("Line {}: While cond must be bool", line_num)); }
+                        for s in body { self.check_stmt(s)?; }
+
+                        let mut changed = false;
+                        for (id, t1) in self.current_types.clone() {
+                            match old.get(&id) {
+                                Some(t2) => {
+                                    let merged = t1.merge(t2);
+                                    if merged != *t2 {
+                                        loop_types.insert(id, merged); changed = true;
+                                    }
+                                }
+                                None => {
+                                    loop_types.insert(id, t1); changed = true;
+                                }
+                            }
+                        }
+                        if !changed { break; }
+                    }
+                    self.current_types = loop_types;
+                }
+                Stmt::Drop(_) => {}
+            }
+
+            self.env_after.insert(s_id, self.current_types.clone());
+            Ok(())
+        }
+    }
+}
+
 pub mod drop_analyzer {
     use crate::ast::*;
     use std::collections::{HashMap, HashSet};
@@ -430,8 +671,9 @@ pub mod drop_analyzer {
     type AliasState = Vec<AliasClass>;
 
     pub struct DropAnalyzer {
-        string_vars: HashSet<VarId>,
         var_names: HashMap<VarId, String>,
+        env_before: HashMap<usize, HashMap<usize, TypeSet>>,
+        env_after: HashMap<usize, HashMap<usize, TypeSet>>,
         live_in: HashMap<usize, LiveSet>,
         live_out: HashMap<usize, LiveSet>,
         live_in_then: HashMap<usize, LiveSet>,
@@ -440,32 +682,52 @@ pub mod drop_analyzer {
     }
 
     impl DropAnalyzer {
-        // Bootstraps constraints required to trace abstract memory graph effectively
-        pub fn new(string_vars: Vec<VarId>, var_names: HashMap<VarId, String>) -> Self {
+        // Creates an analyzer from the variable names (by id) and the per-statement
+        // types computed by the type checker.
+        pub fn new(var_names: HashMap<VarId, String>, env_before: HashMap<usize, HashMap<usize, TypeSet>>, env_after: HashMap<usize, HashMap<usize, TypeSet>>) -> Self {
             Self {
-                string_vars: string_vars.into_iter().collect(),
-                var_names,
+                var_names, env_before, env_after,
                 live_in: HashMap::new(), live_out: HashMap::new(),
                 live_in_then: HashMap::new(), live_in_else: HashMap::new(), live_in_body: HashMap::new(),
             }
         }
 
-        // Resolves liveness paths bottom-up evaluating closure exits across branching scenarios robustly
+        // Backward live-variable analysis over the variables that may hold strings.
+        // A variable is live if its current value may still be read later. Records
+        // the live set before and after every statement, at the start of each if
+        // branch, and at the start of each loop body (loops are iterated to a fixed
+        // point). `out_live` is the live set after the block; returns the live set
+        // at its start.
         pub fn compute_liveness(&mut self, stmts: &[Stmt], out_live: &LiveSet) -> LiveSet {
             let mut curr = out_live.clone();
             for stmt in stmts.iter().rev() {
                 let s_id = stmt.id();
                 self.live_out.insert(s_id, curr.clone());
+
+                let env_b = self.env_before.get(&s_id).unwrap().clone();
+
                 match stmt {
-                    Stmt::VarDecl { var_id, init, .. } => { curr.remove(var_id); self.use_expr(init, &mut curr); }
-                    Stmt::Assign { var_id, expr, .. } => { if self.string_vars.contains(var_id) { curr.remove(var_id); } self.use_expr(expr, &mut curr); }
-                    Stmt::Print { var_id, .. } | Stmt::Input { var_id, .. } => { if self.string_vars.contains(var_id) { curr.insert(*var_id); } }
+                    Stmt::VarDecl { var_id, init, .. } => {
+                        curr.remove(var_id);
+                        self.use_expr(init, &mut curr, &env_b);
+                    }
+                    Stmt::Assign { var_id, expr, .. } => {
+                        curr.remove(var_id);
+                        self.use_expr(expr, &mut curr, &env_b);
+                    }
+                    Stmt::Print { var_id, .. } => {
+                        if let Some(ts) = env_b.get(var_id) { if ts.has_str { curr.insert(*var_id); } }
+                    }
+                    Stmt::Input { var_id, .. } => {
+                        curr.remove(var_id);
+                    }
                     Stmt::If { cond, then_body, else_body, .. } => {
                         let l_then = self.compute_liveness(then_body, &curr);
                         let l_else = if let Some(eb) = else_body { self.compute_liveness(eb, &curr) } else { curr.clone() };
-                        self.live_in_then.insert(s_id, l_then.clone()); self.live_in_else.insert(s_id, l_else.clone());
+                        self.live_in_then.insert(s_id, l_then.clone());
+                        self.live_in_else.insert(s_id, l_else.clone());
                         curr = l_then.union(&l_else).cloned().collect();
-                        self.use_expr(cond, &mut curr);
+                        self.use_expr(cond, &mut curr, &env_b);
                     }
                     Stmt::While { cond, body, .. } => {
                         let mut loop_live = curr.clone();
@@ -473,7 +735,7 @@ pub mod drop_analyzer {
                             let old_live = loop_live.clone();
                             let l_body = self.compute_liveness(body, &loop_live);
                             loop_live = loop_live.union(&l_body).cloned().collect();
-                            self.use_expr(cond, &mut loop_live);
+                            self.use_expr(cond, &mut loop_live, &env_b);
                             if loop_live == old_live { self.live_in_body.insert(s_id, l_body); break; }
                         }
                         curr = loop_live;
@@ -485,25 +747,34 @@ pub mod drop_analyzer {
             curr
         }
 
-        // Appends operand evaluations affecting reference counts over string nodes directly
-        fn use_expr(&self, expr: &Expr, live: &mut LiveSet) {
+        // Marks every variable read by `expr` as live, if it may hold a string.
+        fn use_expr(&self, expr: &Expr, live: &mut LiveSet, env_b: &HashMap<usize, TypeSet>) {
             match expr {
-                Expr::Var(_, id) => { if self.string_vars.contains(id) { live.insert(*id); } }
+                Expr::Var(_, id) => {
+                    if let Some(ts) = env_b.get(id) { if ts.has_str { live.insert(*id); } }
+                }
                 Expr::BinOp { left, right, .. } => {
-                    if self.string_vars.contains(&left.1) { live.insert(left.1); }
-                    if self.string_vars.contains(&right.1) { live.insert(right.1); }
+                    if let Some(ts) = env_b.get(&left.1) { if ts.has_str { live.insert(left.1); } }
+                    if let Some(ts) = env_b.get(&right.1) { if ts.has_str { live.insert(right.1); } }
                 }
                 _ => {}
             }
         }
 
-        // Pulls smallest identifier label representing the allocation group stably
+        // Chooses which variable of an alias class to name in a `drop`. Every member
+        // points to the same string, so any would do; the one with the smallest id is
+        // used so the output is deterministic.
         fn pick_var(&self, class: &AliasClass) -> String {
             let min_id = class.iter().min().unwrap();
             self.var_names.get(min_id).unwrap().clone()
         }
 
-        // Strictly limits permissibility checking aliasing structural equivalents escaping disjoint branch bounds logically
+        // Compares the aliasing in two alias states, considering only `target_vars`:
+        // for every pair of those variables that appear in `s1`, whether they point to
+        // the same string must be the same in `s2`. Used where two paths join (after
+        // an if/else, and between the end and the start of a loop body). If aliasing
+        // differs there, no fixed drop placement frees each string exactly once, so
+        // the program is rejected.
         fn partition_compatible(s1: &AliasState, s2: &AliasState, target_vars: &LiveSet) -> bool {
             let mut m1: HashMap<VarId, usize> = HashMap::new();
             for (i, c) in s1.iter().enumerate() { for v in c { if target_vars.contains(v) { m1.insert(*v, i); } } }
@@ -517,7 +788,18 @@ pub mod drop_analyzer {
             true
         }
 
-        // Emits precise AST injection nodes dynamically tracing forward allocation graphs conditionally
+        // Walks a block in order and inserts `drop` statements. It tracks alias
+        // classes: groups of variables that point to the same heap string. A string
+        // literal or concatenation creates a new class; `x = y` adds x to y's class.
+        // A string is dropped when its last reference is overwritten (assignment or
+        // input) or when no variable of its class is live any more. The drop goes
+        // after the statement if that statement just defined a member of the class;
+        // otherwise it goes before the statement, relying on the deferred-drop rule
+        // (the string is freed only after that statement's expression is evaluated).
+        // If and while statements are handled through process_branch, and programs
+        // whose aliasing differs where paths join are rejected. Strings not live at the
+        // end of the block are dropped there. Returns the rewritten block and the alias
+        // state at its end.
         pub fn process_blocks(&self, stmts: &[Stmt], mut state: AliasState, block_out_live: &LiveSet) -> Result<(Vec<Stmt>, AliasState), String> {
             let mut new_stmts = Vec::new();
             for stmt in stmts {
@@ -526,36 +808,57 @@ pub mod drop_analyzer {
                 let mut drops_after = Vec::new();
                 let mut next_state = state.clone();
 
+                let env_b = self.env_before.get(&stmt_id).unwrap();
+                let env_a = self.env_after.get(&stmt_id).unwrap();
+
                 match stmt {
                     Stmt::VarDecl { var_id, init, .. } => {
-                        if self.string_vars.contains(var_id) {
+                        let is_str = env_a.get(var_id).map(|t| t.has_str).unwrap_or(false);
+                        if is_str {
                             if let Expr::Var(_, r) = init {
                                 for class in &mut next_state { if class.contains(r) { class.insert(*var_id); } }
                             } else { next_state.push(vec![*var_id].into_iter().collect()); }
                         }
                     }
                     Stmt::Assign { var_id, expr, .. } => {
-                        if self.string_vars.contains(var_id) {
-                            let is_self_assign = if let Expr::Var(_, r) = expr { r == var_id } else { false };
-                            if !is_self_assign {
-                                for class in &mut next_state {
-                                    if class.remove(var_id) && class.is_empty() { drops_before.push(self.var_names.get(var_id).unwrap().clone()); }
-                                }
-                                next_state.retain(|c| !c.is_empty());
-                                if let Expr::Var(_, r) = expr {
+                        let was_str = env_b.get(var_id).map(|t| t.has_str).unwrap_or(false);
+                        let is_str = env_a.get(var_id).map(|t| t.has_str).unwrap_or(false);
+                        let is_self_assign = if let Expr::Var(_, r) = expr { r == var_id } else { false };
+
+                        if was_str && !is_self_assign {
+                            for class in &mut next_state {
+                                if class.remove(var_id) && class.is_empty() { drops_before.push(self.var_names.get(var_id).unwrap().clone()); }
+                            }
+                            next_state.retain(|c| !c.is_empty());
+                        }
+
+                        if is_str {
+                            if let Expr::Var(_, r) = expr {
+                                if !is_self_assign {
                                     for class in &mut next_state { if class.contains(r) { class.insert(*var_id); } }
-                                } else { next_state.push(vec![*var_id].into_iter().collect()); }
+                                }
+                            } else if let Expr::StrLit(_) | Expr::BinOp { .. } = expr {
+                                next_state.push(vec![*var_id].into_iter().collect());
                             }
                         }
                     }
-                    Stmt::If { cond, then_body, else_body, cond_line, then_open, then_close, else_line, else_open, else_close, .. } => {
+                    Stmt::Input { var_id, .. } => {
+                        let was_str = env_b.get(var_id).map(|t| t.has_str).unwrap_or(false);
+                        if was_str {
+                            for class in &mut next_state {
+                                if class.remove(var_id) && class.is_empty() { drops_before.push(self.var_names.get(var_id).unwrap().clone()); }
+                            }
+                            next_state.retain(|c| !c.is_empty());
+                        }
+                    }
+                    Stmt::If { cond, then_body, else_body, cond_line, then_open, then_close, else_line, else_open, else_close, line_num, .. } => {
                         let (then_s, t_state) = self.process_branch(then_body, &next_state, &self.live_in_then[&stmt_id], &self.live_out[&stmt_id])?;
                         let (else_s, e_state) = if let Some(eb) = else_body {
                             self.process_branch(eb, &next_state, &self.live_in_else[&stmt_id], &self.live_out[&stmt_id])?
                         } else { self.process_branch(&[], &next_state, &self.live_in_else[&stmt_id], &self.live_out[&stmt_id])? };
 
                         if !Self::partition_compatible(&t_state, &e_state, &self.live_out[&stmt_id]) {
-                            return Err("Permissiveness error: Unable to reconcile divergent string aliasing across if/else branches.".into());
+                            return Err(format!("Line {}: Permissiveness error: Unable to reconcile divergent string aliasing across if/else branches.", line_num));
                         }
 
                         let mut merged = Vec::new();
@@ -563,32 +866,43 @@ pub mod drop_analyzer {
                             class.retain(|v| self.live_out[&stmt_id].contains(v));
                             if !class.is_empty() { merged.push(class); }
                         }
-                        
+
                         let (mut final_else_line, mut final_else_open, mut final_else_close) = (else_line.clone(), else_open.clone(), else_close.clone());
                         if else_s.len() > 0 && final_else_line.is_none() {
                             final_else_line = Some("else".to_string()); final_else_open = Some("{".to_string()); final_else_close = Some("}".to_string());
                         }
-                        
+
                         new_stmts.push(Stmt::If {
                             stmt_id, cond: cond.clone(), cond_line: cond_line.clone(), then_open: then_open.clone(), then_body: then_s, then_close: then_close.clone(),
-                            else_line: final_else_line, else_open: final_else_open, else_body: Some(else_s), else_close: final_else_close,
+                            else_line: final_else_line, else_open: final_else_open, else_body: Some(else_s), else_close: final_else_close, line_num: *line_num
                         });
                         state = merged; continue;
                     }
-                    Stmt::While { cond, body, cond_line, body_open, body_close, .. } => {
+                    Stmt::While { cond, body, cond_line, body_open, body_close, line_num, .. } => {
                         let mut loop_inv = next_state.clone();
                         for class in &mut loop_inv { class.retain(|v| self.live_in[&stmt_id].contains(v)); }
                         loop_inv.retain(|c| !c.is_empty());
 
                         let (body_s, body_out_state) = self.process_branch(body, &next_state, &self.live_in_body[&stmt_id], &self.live_in[&stmt_id])?;
                         if !Self::partition_compatible(&body_out_state, &loop_inv, &self.live_in[&stmt_id]) {
-                            return Err("Permissiveness error: String aliasing mutates unsafely across while loop iterations.".into());
+                            return Err(format!("Line {}: Permissiveness error: String aliasing mutates unsafely across while loop iterations.", line_num));
                         }
-                        
+
+                        let out = &self.live_out[&stmt_id];
+                        let mut after_drops = Vec::new();
+                        let mut kept = Vec::new();
+                        for mut class in loop_inv {
+                            let orig = class.clone();
+                            class.retain(|v| out.contains(v));
+                            if class.is_empty() { after_drops.push(self.pick_var(&orig)); }
+                            else { kept.push(class); }
+                        }
+
                         new_stmts.push(Stmt::While {
-                            stmt_id, cond: cond.clone(), cond_line: cond_line.clone(), body_open: body_open.clone(), body: body_s, body_close: body_close.clone(),
+                            stmt_id, cond: cond.clone(), cond_line: cond_line.clone(), body_open: body_open.clone(), body: body_s, body_close: body_close.clone(), line_num: *line_num
                         });
-                        state = loop_inv; continue;
+                        if !after_drops.is_empty() { new_stmts.push(Stmt::Drop(after_drops)); }
+                        state = kept; continue;
                     }
                     _ => {}
                 }
@@ -600,11 +914,11 @@ pub mod drop_analyzer {
                     let orig = class.clone();
                     class.retain(|v| stmt_out.contains(v));
                     if class.is_empty() && !orig.is_empty() {
-                        let is_modified = match stmt { Stmt::VarDecl { var_id, .. } | Stmt::Assign { var_id, .. } => orig.contains(var_id), _ => false };
+                        let is_modified = match stmt { Stmt::VarDecl { var_id, .. } | Stmt::Assign { var_id, .. } | Stmt::Input { var_id, .. } => orig.contains(var_id), _ => false };
                         if is_modified { drops_after.push(self.pick_var(&orig)); } else { drops_before.push(self.pick_var(&orig)); }
                     } else if !class.is_empty() { final_state.push(class); }
                 }
-                
+
                 if !drops_before.is_empty() { new_stmts.push(Stmt::Drop(drops_before)); }
                 new_stmts.push(stmt.clone());
                 if !drops_after.is_empty() { new_stmts.push(Stmt::Drop(drops_after)); }
@@ -622,7 +936,9 @@ pub mod drop_analyzer {
             Ok((new_stmts, final_state))
         }
 
-        // Sub-closure processor preserving isolated environments across discrete blocks safely
+        // Processes an if branch or a loop body. Strings that are not live on entry
+        // to the branch are dropped at its start; the remaining alias classes become
+        // the branch's starting state. Returns the rewritten branch and its end state.
         fn process_branch(&self, stmts: &[Stmt], parent_state: &AliasState, branch_in: &LiveSet, branch_out: &LiveSet) -> Result<(Vec<Stmt>, AliasState), String> {
             let mut edge_drops = Vec::new();
             let mut entry_state = Vec::new();
@@ -638,20 +954,22 @@ pub mod drop_analyzer {
     }
 }
 
-// Transforms local directory mapping pointing accurately toward _o suffix configuration targets
+// Builds the output file path: `dir/foo.lox` becomes `dir/foo_o.lox`.
 fn compute_output_filename(input_path: &str) -> String {
     let path = Path::new(input_path);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
-            parent.join(format!("{}_o.rs", stem)).to_string_lossy().into_owned()
+            parent.join(format!("{}_o.lox", stem)).to_string_lossy().into_owned()
         }
-        _ => format!("{}_o.rs", stem),
+        _ => format!("{}_o.lox", stem),
     }
 }
 
-// Dumps structurally accurate AST node strings enforcing preservation of raw unformatted Lox text mappings correctly
-fn reconstruct_ast(stmts: &[ast::Stmt], prefix: &str) -> String {
+// Prints statements back as source text. Original statements are printed from
+// their saved source lines (including any comment lines attached to them), and
+// each inserted drop is printed as `drop a, b;`.
+fn reconstruct_ast(stmts: &[ast::Stmt]) -> String {
     let mut out = String::new();
     for stmt in stmts {
         match stmt {
@@ -661,42 +979,58 @@ fn reconstruct_ast(stmts: &[ast::Stmt], prefix: &str) -> String {
             ast::Stmt::If { cond_line, then_open, then_body, then_close, else_line, else_open, else_body, else_close, .. } => {
                 out.push_str(cond_line); out.push('\n');
                 out.push_str(then_open); out.push('\n');
-                out.push_str(&reconstruct_ast(then_body, prefix));
+                out.push_str(&reconstruct_ast(then_body));
                 out.push_str(then_close); out.push('\n');
                 if let Some(eline) = else_line {
                     out.push_str(eline); out.push('\n');
                     out.push_str(else_open.as_ref().unwrap()); out.push('\n');
-                    if let Some(eb) = else_body { out.push_str(&reconstruct_ast(eb, prefix)); }
+                    if let Some(eb) = else_body { out.push_str(&reconstruct_ast(eb)); }
                     out.push_str(else_close.as_ref().unwrap()); out.push('\n');
                 }
             }
             ast::Stmt::While { cond_line, body_open, body, body_close, .. } => {
                 out.push_str(cond_line); out.push('\n');
                 out.push_str(body_open); out.push('\n');
-                out.push_str(&reconstruct_ast(body, prefix));
+                out.push_str(&reconstruct_ast(body));
                 out.push_str(body_close); out.push('\n');
             }
             ast::Stmt::Drop(vars) => {
-                out.push_str(&format!("{}drop {};\n", prefix, vars.join(", ")));
+                out.push_str(&format!("drop {};\n", vars.join(", ")));
             }
         }
     }
     out
 }
 
-// Orchestrates the AST pipeline handling exceptions implicitly over Lox context bounds reliably
+// Runs the whole transformation: parse, resolve scopes, type-check, compute
+// liveness, insert drops, and print the result. Comment lines after the last
+// statement are appended at the end. The first error found aborts the
+// transformation and is returned.
 fn transform_lox(source: &str) -> Result<String, String> {
-    let mut stmts = parser::parse(source)?;
+    let (mut stmts, trailing_comments) = parser::parse(source)?;
+
+    let mut resolver = scope_resolver::ScopeResolver::new();
+    for stmt in &mut stmts { resolver.resolve_stmt(stmt)?; }
+
     let mut checker = type_checker::TypeChecker::new();
-    for stmt in &mut stmts { checker.check_stmt(stmt)?; }
-    let mut analyzer = drop_analyzer::DropAnalyzer::new(checker.string_vars, checker.var_names);
+    for stmt in &stmts { checker.check_stmt(stmt)?; }
+
+    let mut analyzer = drop_analyzer::DropAnalyzer::new(resolver.var_names, checker.env_before, checker.env_after);
     let empty_set = HashSet::new();
     analyzer.compute_liveness(&stmts, &empty_set);
+
     let (final_stmts, _) = analyzer.process_blocks(&stmts, Vec::new(), &empty_set)?;
-    Ok(reconstruct_ast(&final_stmts, "")) 
+    let mut output = reconstruct_ast(&final_stmts);
+    for comment in trailing_comments {
+        output.push_str(&comment);
+        output.push('\n');
+    }
+    Ok(output)
 }
 
-// Execution interface initializing I/O handling processing cleanly
+// Command-line entry point: `Lox-transformer <file.lox>`. On success, writes the
+// transformed program to `<file>_o.lox` and exits with code 0. On any error, prints
+// a message to stderr, writes no output file, and exits with code 1.
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() != 2 {

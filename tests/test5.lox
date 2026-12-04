@@ -1,0 +1,82 @@
+var s1 = "hello";
+var s2 = "world";
+var s3 = s1;
+var s4 = s1 + s2;
+s3 = s4;
+print s3;
+var c1 = 1;
+var c2 = 2;
+var cond1 = c1 < c2;
+var s5 = "test";
+if (cond1)
+{
+print s5;
+}
+else
+{
+print s5;
+}
+var inVar = 0;
+input inVar;
+var n1 = 0;
+var cond2 = inVar == n1;
+var s6 = "base";
+var s7 = "";
+if (cond2)
+{
+s7 = s6;
+print s7;
+}
+else
+{
+var temp = "temp";
+s7 = temp;
+print s7;
+}
+var counter = 0;
+var limit = 3;
+var loopStr = "A";
+var appendStr = "B";
+var loopCond = counter < limit;
+while (loopCond)
+{
+loopStr = loopStr + appendStr;
+var one = 1;
+counter = counter + one;
+loopCond = counter < limit;
+}
+print loopStr;
+var baseStr = "chain";
+var link1 = baseStr;
+var link2 = link1;
+print link2;
+var deadStr = "ghost";
+var aliveStr = "visible";
+print aliveStr;
+var n2 = 5;
+var blockCond = n1 < n2;
+var outStr = "outer";
+if (blockCond)
+{
+var inStr = "inner";
+outStr = inStr;
+}
+print outStr;
+var xStr = "X";
+var yStr = "Y";
+var tempStr = xStr;
+xStr = yStr;
+yStr = tempStr;
+print xStr;
+print yStr;
+var part1 = "P1";
+var part2 = "P2";
+var part3 = "P3";
+var res1 = part1 + part2;
+var res2 = res1 + part3;
+print res2;
+var math1 = 10;
+var math2 = 20;
+var mathRes = math1 + math2;
+var mathBool = math1 == mathRes;
+print mathBool;

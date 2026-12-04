@@ -1,10 +1,22 @@
 var x = "hello";
-var y = "";
-var n = 0;
-input n;
-var k = 5;
-if (n < k)
+var y = "world";
+var i = 78;
+var u=9;
+if(u>u)
 {
-y = x;
+    i="klo";
+}
+input i;
+var n = 5;
+
+if(i<n)
+{
+ y="o";
+}
+
+while (i < n)
+{
+y = "how";
 }
 print y;
+

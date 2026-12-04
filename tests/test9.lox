@@ -1,0 +1,17 @@
+var strA = "first";
+var strB = "second";
+var iter = 0;
+input iter;
+var threshold = 5;
+var cond = iter < threshold;
+if (cond)
+{
+strB = strA;
+}
+else
+{
+var strC = "third";
+strA = strC;
+}
+print strA;
+print strB;

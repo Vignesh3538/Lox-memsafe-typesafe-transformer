@@ -1,0 +1,17 @@
+var dynVar = 0;
+input dynVar;
+var limit = 5;
+var cond = dynVar < limit;
+if (cond)
+{
+dynVar = "Input is small";
+var extra = "!";
+dynVar = dynVar + extra;
+print dynVar;
+}
+else
+{
+var extraNum = 10;
+dynVar = dynVar + extraNum;
+print dynVar;
+}

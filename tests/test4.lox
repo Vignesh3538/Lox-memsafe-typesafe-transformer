@@ -1,3 +1,5 @@
 var x = 4;
 var y = "hello";
-var z = x + y;
+var f=y;
+var l=f;
+var z = x + l;

@@ -1,0 +1,10 @@
+var base = "root";
+var alias1 = base;
+var alias2 = alias1;
+var alias3 = alias2;
+var suffix = " branch";
+var combined = alias3 + suffix;
+var temp1 = "temp";
+alias3 = temp1;
+print combined;
+print base;

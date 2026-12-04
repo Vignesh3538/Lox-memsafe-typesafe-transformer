@@ -1,4 +1,10 @@
-var x = "";
-var y = x;
+//hello
+var x = "a";     //world      
+var n=90;
+var z=900;
+if (n < z)
+{
+x = n;
+}
+x = "b";
 print x;
-print y;
